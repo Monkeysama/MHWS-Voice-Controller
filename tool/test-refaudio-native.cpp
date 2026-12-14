@@ -9,7 +9,7 @@ int main() {
     std::filesystem::create_directories(root / L"REFAudio/clients/deepseekcat");
     std::filesystem::create_directories(root / L"REFAudio/clients/other");
     BassApi bass;
-    check(bass.load(L"reframework/data/REFAudio/REFAudio_BASS.dll"), "bass load");
+    check(bass.load(std::filesystem::absolute(L"reframework/data/REFAudio/REFAudio_BASS.dll").make_preferred()), "bass load");
     check(bass.init(-1, 44100, BASS_DEVICE_3D, nullptr, nullptr), "bass init");
     // 6 声道 PCM WAV，所有输入声道都应参与平均混合。
     std::vector<unsigned char> wave(44 + 4410 * 6 * 2, 0);
@@ -34,6 +34,23 @@ int main() {
     DWORD io_error{}; bool io_ok{};
     check(utf8_write_file(root,"VoiceController/Groups/测试/group.json","{\"name\":\"测试\"}",io_error),"UTF8 bridge write");
     check(utf8_read_file(root,"VoiceController/Groups/测试/group.json",io_ok)=="{\"name\":\"测试\"}" && io_ok,"UTF8 bridge read");
+    // 快照只列直接子目录，保留多行清单和空分组。枚举失败不能覆盖已有结果。
+    auto read_file=[&](const std::filesystem::path& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});};
+    const auto groups = root / L"VoiceController/Groups";
+    const auto index_file = root / L"REFAudio/audio_groups_utf8.txt";
+    std::string previous;
+    const std::string manifest = "{\r\n\"name\":\"测试\"\r\n}";
+    std::filesystem::create_directories(groups / L"empty");
+    check(utf8_write_file(root, "VoiceController/Groups/测试/group.json", manifest, io_error), "group update");
+    check(publish_groups(root, index_file, "session", previous), "first group scan");
+    const auto expected = "REFAudioGroups\t1\tsession\nG\tempty\t0\n\nG\t测试\t" +
+        std::to_string(manifest.size()) + "\n" + manifest + "\nEND\t2\n";
+    check(previous == expected && read_file(index_file) == expected, "complete UTF-8 group index");
+    check(!publish_groups(root / L"missing", index_file, "session", previous) &&
+        read_file(index_file) == expected, "preserve last complete group index");
+    std::filesystem::remove(groups / L"empty");
+    check(publish_groups(root, index_file, "session", previous) &&
+        read_file(index_file).find("END\t1\n") != std::string::npos, "group removed");
     std::map<std::string,MailboxClient> clients;
     auto base=root/L"REFAudio";auto dir=base/L"clients/deepseekcat";
     // 声卡输出缓冲和调度时间不确定；以真实状态为准，在有界超时内轮询。
@@ -154,7 +171,6 @@ int main() {
     check(!clients["deepseekcat"].stream,"healthy continuous audio ends without stream leakage");
     // 流式 3D 真实 BASS 验收：纯 PCM 客户端不创建 command.txt，位置快照不占用命令确认。
     auto three_dir=base/L"clients"/L"stream3d";std::filesystem::create_directories(three_dir);
-    auto read_file=[&](const std::filesystem::path& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});};
     auto tick=[&](){poll_mailboxes(bass,base,root,"boot",clients,0);};
     auto make_start=[&](const std::string& id,const std::string& extra="",int chans=1){return std::string(
         "{\"boot_id\":\"boot\",\"session_id\":\"three\",\"request_id\":\"")+id+

@@ -495,10 +495,20 @@ local function apply_runtime_config()
     end
 end
 
--- 帧线程定期扫描 Groups 下的分组文件夹；文件夹或清单变化时才重新合成并编译。
+-- 新后端只读取已发布的分组快照。旧版 DLL 没有快照能力时才走原扫描路径。
 local function scan_groups(now)
     if now < next_group_scan then return end
+    local forced = next_group_scan == 0
     next_group_scan = now + GROUP_SCAN_INTERVAL
+    local index, content
+    if replacement_client.group_index_boot then
+        -- 后端每五秒检查目录，脚本错开轮询，避免恰好错过一次发布再多等五秒。
+        next_group_scan = now + 1
+        content = replacement_client.read_all("REFAudio\\audio_groups_utf8.txt")
+        if not forced and content and content == replacement_client.last_group_index then return end
+        index = GroupStore.parse_index(content, replacement_client.group_index_boot)
+        if not index then return end
+    end
 
     local catalog_index = {}
     if type(catalog_snapshot) == "table" and type(catalog_snapshot.files) == "table" then
@@ -516,6 +526,7 @@ local function scan_groups(now)
     end or nil
 
     local scan = GroupStore.scan({
+        index = index,
         glob = glob_fn,
         read = read_fn,
         decode = json.load_string,
@@ -527,6 +538,7 @@ local function scan_groups(now)
     })
     -- 指纹只覆盖扫描内容：scannedAt 每次都变，若计入指纹会每轮都重编译并刷屏日志。
     local signature = GroupStore.canonical({groups = scan.groups, rejects = scan.rejects})
+    replacement_client.last_group_index = content
     if signature == group_signature then return end
     group_signature = signature
     scan.scannedAt = os.date("!%Y-%m-%dT%H:%M:%SZ")

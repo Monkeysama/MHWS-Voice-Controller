@@ -359,6 +359,52 @@ bool ensure_group_audio_directory(const std::filesystem::path& data_dir,
     return true;
 }
 
+// 音频工作线程只遍历 Groups 的直接子目录。按字节长度保留 group.json 原文，
+// 包括中文路径、多行内容和空分组。枚举或读取中断时沿用上一份完整快照。
+bool publish_groups(const std::filesystem::path& data_dir, const std::filesystem::path& output,
+    const std::string& boot, std::string& previous) {
+    const auto root = data_dir / L"VoiceController" / L"Groups";
+    std::error_code ec;
+    std::map<std::string, std::string> groups;
+    auto it = std::filesystem::directory_iterator(root, ec);
+    if (ec) return false;
+    for (; it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        if (ec) return false;
+        if (!it->is_directory(ec)) {
+            if (ec) return false;
+            continue;
+        }
+        const auto name = it->path().filename().wstring();
+        if (!is_safe_group_directory_name(name)) continue;
+        const auto folder = wide_to_utf8(name);
+        if (folder.empty()) return false;
+        auto& text = groups[folder];
+        const auto manifest = it->path() / L"group.json";
+        if (!std::filesystem::exists(manifest, ec)) {
+            if (ec) return false;
+            continue;
+        }
+        std::ifstream file(manifest, std::ios::binary | std::ios::ate);
+        if (!file) return false;
+        const auto length = file.tellg();
+        if (length < 0) return false;
+        text.resize(static_cast<size_t>(length));
+        file.seekg(0);
+        if (!file.read(text.data(), length)) return false;
+    }
+    if (ec) return false;
+    std::ostringstream stream;
+    stream << "REFAudioGroups\t1\t" << boot << '\n';
+    for (const auto& [name, text] : groups)
+        stream << "G\t" << name << '\t' << text.size() << '\n' << text << '\n';
+    stream << "END\t" << groups.size() << '\n';
+    auto content = stream.str();
+    if (content == previous && std::filesystem::exists(output, ec)) return true;
+    if (!write_text_atomic(output, content)) return false;
+    previous = std::move(content);
+    return true;
+}
+
 struct CatalogFile {
     std::string file;
     std::uint64_t duration_ms{};
@@ -558,6 +604,7 @@ void run_audio_worker() {
     const auto channels_path = base_dir / L"audio_channels.txt";
     const auto backend_path = base_dir / L"audio_backend.txt";
     const auto catalog_path = base_dir / L"audio_catalog_utf8.txt";
+    const auto groups_path = base_dir / L"audio_groups_utf8.txt";
     const auto data_dir = base_dir.parent_path();
 
     // A command from an earlier game session must never auto-start music.
@@ -575,7 +622,7 @@ void run_audio_worker() {
     }
     std::map<std::string, MailboxClient> mailboxes;
     const std::string backend_marker =
-        "REFAudio\t1\tmultichannel=1\tmax_channels=32\tgroup_dirs=1\tcatalog_utf8=1\tspatial3d=1\tspatial_batch=1\tclient_mailboxes=1\tclient_protocol=1\tmax_clients=16\tspatial_downmix=1\tclient_spatial3d=1\tclient_spatial_gain=1\tstreaming_pcm=1\tstreaming_3d=1\tstream_protocol=1\tstream_spatial_protocol=1\tstream_spatial_gain=1\tstream_push_eof=1\tstream_rebuffer=1\tboot_id=" + boot;
+        "REFAudio\t1\tmultichannel=1\tmax_channels=32\tgroup_dirs=1\tgroup_index=1\tcatalog_utf8=1\tspatial3d=1\tspatial_batch=1\tclient_mailboxes=1\tclient_protocol=1\tmax_clients=16\tspatial_downmix=1\tclient_spatial3d=1\tclient_spatial_gain=1\tstreaming_pcm=1\tstreaming_3d=1\tstream_protocol=1\tstream_spatial_protocol=1\tstream_spatial_gain=1\tstream_push_eof=1\tstream_rebuffer=1\tboot_id=" + boot;
     DeleteFileW(backend_path.c_str());
     BassApi bass;
     if (!bass.load(base_dir / L"REFAudio_BASS.dll")) {
@@ -589,6 +636,8 @@ void run_audio_worker() {
         CloseHandle(mutex);
         return;
     }
+    std::string previous_groups;
+    publish_groups(data_dir, groups_path, boot, previous_groups);
     write_text_atomic(backend_path, backend_marker);
     write_utf8_audio_catalog(bass, data_dir, catalog_path);
 
@@ -596,6 +645,7 @@ void run_audio_worker() {
     std::string last_command;
     auto next_catalog_scan = std::chrono::steady_clock::now() +
         std::chrono::seconds(10);
+    auto next_group_scan = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     write_status(status_path, "stopped", "0");
 
     while (g_running) {
@@ -611,6 +661,7 @@ void run_audio_worker() {
                 if (success && parts[2] == "utf8_read") payload = utf8_read_file(data_dir, relative_path, read_ok), success = read_ok;
                 DWORD io_error = ERROR_SUCCESS;
                 if (success && parts[2] == "utf8_write") success = utf8_write_file(data_dir, relative_path, payload, io_error);
+                if (success && parts[2] == "utf8_write") next_group_scan = std::chrono::steady_clock::now();
                 write_text_atomic(utf8_response_path, parts[1] + "\t" + (success ? "ok\t" : "error\t") + (success ? hex_encode(payload) : ("utf8_io_" + std::to_string(io_error))) + "\n");
             }
             DeleteFileW(utf8_command_path.c_str());
@@ -659,6 +710,7 @@ void run_audio_worker() {
                         std::string error;
                         if (!ensure_group_audio_directory(data_dir, parts[4], error))
                             write_status(status_path, "error", error);
+                        else next_group_scan = std::chrono::steady_clock::now();
                     }
                 } else if (is_load) {
                     const std::size_t path_index = channelized ? 4 : 3;
@@ -798,6 +850,10 @@ void run_audio_worker() {
         poll_mailboxes(bass, base_dir, data_dir, boot, mailboxes, channels.size());
         write_channels_status(bass, channels, channels_path);
         const auto current_time = std::chrono::steady_clock::now();
+        if (current_time >= next_group_scan) {
+            publish_groups(data_dir, groups_path, boot, previous_groups);
+            next_group_scan = current_time + std::chrono::seconds(5);
+        }
         if (current_time >= next_catalog_scan) {
             write_utf8_audio_catalog(bass, data_dir, catalog_path);
             next_catalog_scan = current_time + std::chrono::seconds(10);

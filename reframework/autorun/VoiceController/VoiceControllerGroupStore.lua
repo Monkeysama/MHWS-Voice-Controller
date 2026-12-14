@@ -421,18 +421,47 @@ function GroupStore.collect_folders(glob_fn, catalog_files, pattern)
     return result, rejects
 end
 
+-- 按二进制读取 REFAudio 工作线程发布的目录快照。只接受本次启动的完整结果，
+-- 不能把上次运行的目录或未读完的文件当成用户卸载了语音包。
+function GroupStore.parse_index(content, boot)
+    if type(content) ~= "string" then return nil end
+    local id, pos = content:match("^REFAudioGroups\t1\t([%w_-]+)\n()")
+    if not pos or id ~= boot then return nil end
+    local index = {folders = {}, manifests = {}}
+    while content:sub(pos, pos + 1) == "G\t" do
+        local name, length, first = content:match("^G\t([^\t\n]+)\t(%d+)\n()", pos)
+        if not first or index.manifests[name] ~= nil then return nil end
+        local last = first + tonumber(length)
+        if last > #content or content:sub(last, last) ~= "\n" then return nil end
+        index.manifests[name] = content:sub(first, last - 1)
+        if normalize_folder(name) == name then index.folders[#index.folders + 1] = name end
+        pos = last + 1
+    end
+    local count = 0
+    for _ in pairs(index.manifests) do count = count + 1 end
+    if content:sub(pos) ~= "END\t" .. count .. "\n" then return nil end
+    return index
+end
+
 -- 扫描全部分组文件夹；没有清单的文件夹也会返回空规则分组。
 function GroupStore.scan(deps)
     deps = deps or {}
     local entries = {}
-    local folders, rejects = GroupStore.collect_folders(
-        deps.glob, deps.catalog_files, deps.pattern)
+    local folders, rejects
+    if deps.index then
+        folders, rejects = deps.index.folders, {}
+    else
+        folders, rejects = GroupStore.collect_folders(deps.glob, deps.catalog_files, deps.pattern)
+    end
     for _, folder in ipairs(folders) do
         local manifest_path = GroupStore.ROOT .. "\\" .. folder .. "\\" .. GroupStore.MANIFEST
-        -- 非 ASCII 目录名读不到清单（路径会被本机代码页改写），按“无清单”处理并标记不可写。
         local readable = GroupStore.is_writable_folder(folder)
-        local content = readable and deps.read and deps.read(manifest_path) or nil
-        if not readable and type(deps.utf8_read) == "function" then
+        local content
+        if deps.index then
+            content = deps.index.manifests[folder]
+        elseif readable and deps.read then
+            content = deps.read(manifest_path)
+        elseif not readable and type(deps.utf8_read) == "function" then
             content = deps.utf8_read(manifest_path)
         end
         local writable = readable

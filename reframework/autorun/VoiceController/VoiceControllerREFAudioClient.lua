@@ -283,6 +283,8 @@ check_backend = function(client, now)
         and string.find(marker, "multichannel=1", 1, true) ~= nil
     client.group_dirs_ready = client.backend_ready
         and string.find(marker, "group_dirs=1", 1, true) ~= nil
+    client.group_index_boot = client.backend_ready and marker:find("\tgroup_index=1\t", 1, true)
+        and marker:match("\tboot_id=([%w_-]+)") or nil
     client.spatial_3d_ready = client.backend_ready
         and string.find(marker, "spatial3d=1", 1, true) ~= nil
     client.spatial_batch_ready = client.spatial_3d_ready
